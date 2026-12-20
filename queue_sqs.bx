@@ -1,0 +1,526 @@
+/*
+  queue_sqs: jobs for the BinX queue package, kept in Amazon SQS.
+
+    import queue
+    import queue_sqs
+
+    let s = queue_sqs.on_sqs()?
+    queue.push(s, queue.job("send_receipt", "1043"))?
+
+  SQS hands each message to one receiver, hides it while that receiver
+  works, and shows it again if it isn't deleted in time. It keeps no table
+  of jobs, so this store passes `queue.check_broker`, and answers what SQS
+  can't do (looking a job up, listing jobs) with Unavailable.
+
+  A queue is an SQS queue of the same name (after a prefix, if given),
+  made the first time it's used. A job's body is JSON: the queue's fields,
+  and its own id, which stays the same when the job is tried again (SQS's
+  message id doesn't). Dead jobs go to the queue `<queue>-dead`, with
+  their last error.
+*/
+
+import crypto
+import json
+import queue
+import sqs
+import time
+
+// ================================================================ the store
+
+/*
+  The store on SQS, with the region and credentials found as the AWS SDKs
+  find them (AWS_REGION, AWS_ACCESS_KEY_ID..., a profile, the instance's
+  role; AWS_ENDPOINT_URL for an emulator such as ElasticMQ or LocalStack).
+*/
+fn on_sqs() -> queue.Store! {
+  store(sqs.connect()?)
+}
+
+// The store on a client you made: another region, a session of your own.
+fn store(c: sqs.Client) -> queue.Store {
+  store_with(c, "")
+}
+
+/*
+  The same, with a prefix for every queue's name: several apps in one
+  account, or tests. SQS names have letters, digits, - and _ (80 at most,
+  with "-dead" for the dead jobs' queue), so the prefix and queue names do
+  too.
+*/
+fn store_with(c: sqs.Client, prefix: String) -> queue.Store {
+  let urls: Channel[Find] = channel()
+  spawn addresses(urls, c)
+  let holder: Channel[Ask] = channel()
+  spawn hold(holder, c, urls)
+  let hub: Channel[Tell] = channel()
+  spawn wake_hub(hub)
+  sqs_store(c, urls, holder, hub, prefix)
+}
+
+// What a message's body carries: the queue's fields as JSON.
+type Body {
+  id: Int
+  kind: String
+  payload: String
+  queue: String
+  priority: Int
+  base: Int              // attempts before this message (SQS counts the rest)
+  max_attempts: Int
+  timeout_ms: Int
+  unique_key: String?
+  trace: String
+  options: String
+  last_error: String
+  not_before: Int        // unix ms: a wait longer than SQS's 15 minutes
+}
+
+private fn body_of(j: queue.Job, base: Int, error: String) -> Body {
+  Body(j.id, j.kind, j.payload, j.queue, j.priority, base, j.max_attempts, j.timeout_ms,
+    j.unique_key, j.trace, queue.options_of(j), error, 0)
+}
+
+// The job a body is, at its `attempt`.
+private fn job_of(b: Body, attempt: Int) -> queue.Job {
+  let j = queue.Job(b.id, b.kind, b.payload, b.queue, b.priority, attempt, b.max_attempts,
+    b.timeout_ms, 0, 0, b.unique_key, b.trace, 0, false, [], 0, 0, 0, false, {})
+  queue.with_options(j, b.options)
+}
+
+// The longest delay SQS takes: 15 minutes. A longer wait is carried in the
+// body, and the message sent again until it's over.
+let LONGEST_DELAY = 900_000
+
+/*
+  How long SQS hides a job taken by a worker: its time limit, and a second
+  more, so a worker stopping a job at its limit gets to say so first.
+*/
+private fn hidden_for(timeout_ms: Int) -> Int {
+  smaller(timeout_ms + 1_000, 43_200_000)
+}
+
+/*
+  Sends a body to the queue at `url`, `wait_ms` from now. Up to 15 minutes
+  SQS waits itself; past that, the body says when, and SQS waits its
+  longest.
+*/
+private fn send(c: sqs.Client, url: String, b: Body, wait_ms: Int) -> ! {
+  var body = b
+  var delay = larger(wait_ms, 0)
+  if delay > LONGEST_DELAY {
+    body.not_before = time.now().unix_ms() + delay
+    delay = LONGEST_DELAY
+  }
+  let _ = c.send_with(url, json.encode(body), sqs.sending().delay(delay))?
+}
+
+private fn sqs_store(c: sqs.Client, urls: Channel[Find], holder: Channel[Ask], hub: Channel[Tell], prefix: String) -> queue.Store {
+  let url_of = fn(name: String) -> String! { address(urls, name) }
+
+  queue.Store(
+    "sqs",
+  // push
+    fn(jobs: List[queue.Job]) -> List[Int]! {
+    var ids: List[Int] = []
+    for j in jobs {
+      var out = j
+      out.id = new_id()
+      let wait = if j.at_ms > 0 { j.at_ms - time.now().unix_ms() } else { j.delay_ms }
+      let url = url_of("{prefix}{j.queue}")?
+      send(c, url, body_of(out, 0, ""), wait)?
+      hub.send(Pushed(j.queue))
+      ids.push(out.id)
+    }
+    ids
+  },
+  // claim
+    fn(name: String, n: Int) -> List[queue.Job]! {
+    let reply: Channel[List[queue.Job]!] = channel()
+    holder.send(Claim("{prefix}{name}", n, reply))
+    reply.receive() ?? []
+  },
+  // finish
+    fn(j: queue.Job, f: queue.Finish) -> ! {
+    if f.state == "ready" {
+      // Its errors and meta changed: sent again, as a new message
+      // carrying the attempts so far, then the old one goes.
+      var again = j
+      again.exceptions = f.errors
+      let base = if f.counted { j.attempt } else { j.attempt - 1 }
+      send(c, url_of("{prefix}{j.queue}")?, body_of(again, base, f.error), f.retry_in_ms)?
+    } else if f.state == "dead" {
+      var dead = j
+      dead.exceptions = f.errors
+      let _ = c.send(url_of("{prefix}{j.queue}-dead")?, json.encode(body_of(dead, j.attempt, f.error)))?
+    }
+    let reply: Channel[Int!] = channel()
+    holder.send(Delete(j.id, reply))
+    let _ = reply.receive() ?? 0
+  },
+  // touch: SQS keeps no progress, but the job stays hidden for its time
+  // limit again, as a worker still at it.
+    fn(id: Int, _progress: String) -> ! {
+    let reply: Channel[Int!] = channel()
+    holder.send(Touch(id, reply))
+    let _ = reply.receive() ?? 0
+  },
+  // find
+    fn(_id: Int) -> queue.Stored?! {
+    Unavailable("queue_sqs: SQS can't look a job up by the queue's id; queue.counts gives how many wait")
+  },
+  // list
+    fn(_state: String, _name: String, _n: Int) -> List[queue.Stored]! {
+    Unavailable("queue_sqs: SQS can't list jobs; queue.counts gives how many wait")
+  },
+  // change
+    fn(_id: Int, _what: String) -> Bool! {
+    Unavailable("queue_sqs: SQS can't find a job by the queue's id to retry, cancel or delete it; dead jobs wait in the queue <queue>-dead")
+  },
+  /*
+      clear: empties a queue's waiting jobs (state "ready"), its dead ones
+      ("dead"), or both (""), with SQS's PurgeQueue, as Laravel does. It
+      gives how many SQS counted, and takes jobs workers hold too. SQS
+      purges a queue once a minute at most: a second clear meanwhile fails
+      with Conflict.
+    */
+    fn(name: String, state: String) -> Int! {
+    var n = 0
+    for q in queues(c, prefix, name)? {
+      if state == "" or state == "ready" {
+        n += purge(c, url_of("{prefix}{q}")?)?
+      }
+      if state == "" or state == "dead" {
+        n += purge(c, url_of("{prefix}{q}-dead")?)?
+      }
+    }
+    n
+  },
+  // counts: from each queue's attributes
+    fn() -> Map[String, Int]! {
+    var out: Map[String, Int] = {}
+    for url in c.queues(prefix)? {
+      let name = name_in(url).slice(prefix.len(), name_in(url).len())
+      let k = c.counts(url)?
+      if name.ends_with("-dead") {
+        out = add_count(out, "{name.slice(0, name.len() - 5)}/dead", k.waiting + k.delayed + k.in_flight)
+      } else {
+        out = add_count(out, "{name}/ready", k.waiting + k.delayed)
+        out = add_count(out, "{name}/running", k.in_flight)
+      }
+    }
+    out
+  },
+  // rescue: SQS shows a job again itself when it's been hidden too long
+    fn(_grace: Int) -> Int! { 0 },
+  // prune: finished jobs aren't kept
+    fn(_ms: Int) -> Int! { 0 },
+  // wake: this program's workers, told by its pushes; workers in other
+  // programs look on their timer
+    fn(names: List[String]) -> queue.Wake?! {
+    let ch: Channel[String] = channel()
+    let id = crypto.random_bytes(6).hex()
+    hub.send(Watch(id, names, ch))
+    queue.Wake(ch, fn() { hub.send(Unwatch(id)) })
+  },
+    none,
+    fn() {
+    holder.send(Stop)
+    urls.send(Find("", channel()))
+    hub.send(Quit)
+  },
+  )
+}
+
+// A job's id: random, positive, and safe as a JSON number everywhere.
+private fn new_id() -> Int {
+  let b = crypto.random_bytes(6)
+  var n = 0
+  for i in 0..6 {
+    n = n * 256 + b.byte(i)
+  }
+  n + 1
+}
+
+// A queue's name, from its address: the last part.
+private fn name_in(url: String) -> String {
+  let parts = url.split("/")
+  parts[parts.len() - 1]
+}
+
+// `counts` with `n` more under `key` (left out while 0).
+private fn add_count(counts: Map[String, Int], key: String, n: Int) -> Map[String, Int] {
+  var out = counts
+  if n > 0 {
+    out[key] = (out[key] ?? 0) + n
+  }
+  out
+}
+
+// The queues `clear` works on: the one named, or every queue of the prefix.
+private fn queues(c: sqs.Client, prefix: String, name: String) -> List[String]! {
+  if name != "" {
+    return [name]
+  }
+  var out: List[String] = []
+  for url in c.queues(prefix)? {
+    let q = name_in(url)
+    if not q.ends_with("-dead") {
+      out.push(q.slice(prefix.len(), q.len()))
+    }
+  }
+  out
+}
+
+// Purges a queue, and gives how many jobs it had.
+private fn purge(c: sqs.Client, url: String) -> Int! {
+  let k = c.counts(url)?
+  c.purge(url)?
+  k.waiting + k.delayed + k.in_flight
+}
+
+private fn larger(a: Int, b: Int) -> Int {
+  if a > b { a } else { b }
+}
+
+private fn smaller(a: Int, b: Int) -> Int {
+  if a < b { a } else { b }
+}
+
+// ================================================================ queue addresses
+
+/*
+  Each queue's address, found once: SQS answers GetQueueUrl, or the queue
+  is made (with its defaults) the first time it's used. An empty name
+  stops the process.
+*/
+type Find {
+  name: String
+  reply: Channel[String!]
+}
+
+// A queue's address, from the process that knows them.
+private fn address(urls: Channel[Find], name: String) -> String! {
+  let reply: Channel[String!] = channel()
+  urls.send(Find(name, reply))
+  reply.receive() ?? Unavailable("queue_sqs: the store is closed")
+}
+
+private fn addresses(box: Channel[Find], c: sqs.Client) {
+  var known: Map[String, String] = {}
+  var closed = false
+  for f in box {
+    // Closed: later asks are told so, not left waiting.
+    if f.name == "" {
+      closed = true
+      continue
+    }
+    if closed {
+      f.reply.send(Unavailable("queue_sqs: the store is closed"))
+      continue
+    }
+    match known[f.name] {
+      some(url) -> f.reply.send(url)
+      none -> {
+        match find_or_make(c, f.name) {
+          ok(url) -> {
+            known[f.name] = url
+            f.reply.send(url)
+          }
+          err(e) -> f.reply.send(e)
+        }
+      }
+    }
+  }
+}
+
+private fn find_or_make(c: sqs.Client, name: String) -> String! {
+  match c.queue_url(name) {
+    ok(url) -> return url
+    err(e) -> {
+      match e.kind {
+        NotFound -> return c.create_queue(name, sqs.queue())
+        _ -> return e
+      }
+    }
+  }
+}
+
+// ================================================================ holding received jobs
+
+/*
+  A received message is deleted or hidden longer by its receipt, which
+  changes each time it's received. One process keeps the receipt of every
+  job this store's workers hold, so a finish from any process finds it.
+*/
+enum Ask {
+  Claim(name: String, n: Int, reply: Channel[List[queue.Job]!])
+  Delete(id: Int, reply: Channel[Int!])
+  Touch(id: Int, reply: Channel[Int!])
+  Stop
+}
+
+// A job held: its queue's address, its receipt, and its time limit.
+type Held {
+  url: String
+  receipt: String
+  timeout_ms: Int
+}
+
+private fn hold(box: Channel[Ask], c: sqs.Client, urls: Channel[Find]) {
+  var held: Map[Int, Held] = {}
+  var stopped = false
+  for a in box {
+    match a {
+      Claim(name, n, reply) -> {
+        // Closed: workers still asking are told, not left waiting.
+        if stopped {
+          reply.send(Unavailable("queue_sqs: the store is closed"))
+          continue
+        }
+        match taken(c, urls, name, n) {
+          ok(got) -> {
+            var jobs: List[queue.Job] = []
+            for g in got {
+              held[g.job.id] = Held(g.url, g.receipt, g.job.timeout_ms)
+              jobs.push(g.job)
+            }
+            reply.send(jobs)
+          }
+          err(e) -> reply.send(e)
+        }
+      }
+      Delete(id, reply) -> {
+        match held[id] {
+          none -> reply.send(0)
+          some(h) -> {
+            let _ = held.remove(id)
+            match c.delete(h.url, h.receipt) {
+              ok -> reply.send(0)
+              err(e) -> reply.send(e)
+            }
+          }
+        }
+      }
+      Touch(id, reply) -> {
+        match held[id] {
+          none -> reply.send(0)
+          some(h) -> {
+            // Too late (SQS showed it again) is nothing to stop a worker for.
+            c.change_visibility(h.url, h.receipt, hidden_for(h.timeout_ms)) catch ignored {}
+            reply.send(0)
+          }
+        }
+      }
+      Stop -> {
+        held = {}
+        stopped = true
+      }
+    }
+  }
+}
+
+// A job taken: its queue's address, and its receipt.
+type Got {
+  job: queue.Job
+  url: String
+  receipt: String
+}
+
+// The jobs of the queue `name` (with its prefix), as `receive` takes them.
+private fn taken(c: sqs.Client, urls: Channel[Find], name: String, n: Int) -> List[Got]! {
+  receive(c, address(urls, name)?, address(urls, "{name}-dead")?, n)
+}
+
+/*
+  Takes up to `n` jobs that are ready now. A job's attempt is the attempts
+  its body carries plus the times SQS has given this message (so a job
+  shown again after its worker stopped counts that try). One past its
+  tries that way goes to the dead queue; one whose long wait isn't over is
+  sent again to wait more; a body that isn't a job goes to the dead queue
+  as it is.
+*/
+private fn receive(c: sqs.Client, url: String, dead: String, n: Int) -> List[Got]! {
+  var out: List[Got] = []
+  while out.len() < n {
+    let got = c.receive(url, sqs.receiving().max(smaller(n - out.len(), 10)).wait(0))?
+    if got.len() == 0 {
+      break
+    }
+    for m in got {
+      let parsed: Body? = json.decode(m.body)
+      match parsed {
+        none -> {
+          let _ = c.send(dead, m.body)?
+          c.delete(url, m.receipt)?
+        }
+        some(b) -> {
+          let now = time.now().unix_ms()
+          let attempt = b.base + m.receive_count
+          if b.not_before > now {
+            send(c, url, b, b.not_before - now)?
+            c.delete(url, m.receipt)?
+          } else if attempt > b.max_attempts {
+            var gone = b
+            gone.base = attempt - 1
+            gone.last_error = "its worker stopped while running it"
+            let _ = c.send(dead, json.encode(gone))?
+            c.delete(url, m.receipt)?
+          } else {
+            // Hidden for the job's own time limit, not the queue's.
+            c.change_visibility(url, m.receipt, hidden_for(b.timeout_ms))?
+            out.push(Got(job_of(b, attempt), url, m.receipt))
+          }
+        }
+      }
+    }
+  }
+  out
+}
+
+// ================================================================ waking workers in this program
+
+enum Tell {
+  Watch(id: String, names: List[String], ch: Channel[String])
+  Unwatch(id: String)
+  Pushed(queue: String)
+  Quit
+}
+
+type Watcher {
+  id: String
+  names: List[String]
+  ch: Channel[String]
+}
+
+// The workers waiting on a store, told of each job pushed to their queues.
+private fn wake_hub(box: Channel[Tell]) {
+  var watching: List[Watcher] = []
+  for a in box {
+    match a {
+      Watch(id, names, ch) -> watching.push(Watcher(id, names, ch))
+      Unwatch(id) -> {
+        var kept: List[Watcher] = []
+        for w in watching {
+          if w.id == id {
+            w.ch.close()
+          } else {
+            kept.push(w)
+          }
+        }
+        watching = kept
+      }
+      Pushed(q) -> {
+        for w in watching {
+          if queue.listed(w.names, q) {
+            w.ch.send(q)
+          }
+        }
+      }
+      Quit -> {
+        for w in watching {
+          w.ch.close()
+        }
+        return
+      }
+    }
+  }
+}

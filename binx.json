@@ -1,0 +1,9 @@
+{
+  "name": "queue_sqs",
+  "license": "Apache-2.0",
+  "dependencies": {
+    "aws": "github.com/binx-packages/aws@main",
+    "queue": "github.com/binx-packages/queue@main",
+    "sqs": "github.com/binx-packages/sqs@main"
+  }
+}

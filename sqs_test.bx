@@ -1,0 +1,318 @@
+/*
+  The SQS store against ElasticMQ, an implementation of SQS's API
+  (./test.sh starts it): the checks every broker store passes, workers of
+  two stores sharing jobs, a worker woken at once, counting and clearing,
+  a long wait, a job shown again past its tries, a body that isn't a job,
+  and queues that go away. Each test has its own prefix, so they run at
+  the same time.
+*/
+
+import aws
+import env
+import json
+import queue
+import queue_sqs
+import sqs
+import time
+
+// A client for the local server; the keys are made up (ElasticMQ takes any).
+fn local() -> sqs.Client {
+  env.set("AWS_ENDPOINT_URL", "http://127.0.0.1:29424") catch e { panic(e.message) }
+  sqs.client(aws.session_with("ca-central-1", aws.credentials("test", "test", "")))
+}
+
+fn closed(s: queue.Store) {
+  let close = s.close
+  close()
+}
+
+fn kind(e: Error) -> String {
+  match e.kind {
+    Invalid -> "Invalid"
+    Unavailable -> "Unavailable"
+    NotFound -> "NotFound"
+    _ -> "other: {e.message}"
+  }
+}
+
+// ================================================================ every broker's checks
+
+fn test_the_sqs_store() -> ! {
+  let s = queue_sqs.store_with(local(), "check-")
+  assert_eq(s.name, "sqs")
+  queue.check_broker(s)?
+  closed(s)
+}
+
+// on_sqs finds the region and keys as the AWS SDKs do.
+fn test_on_sqs_reads_the_environment() -> ! {
+  env.set("AWS_ENDPOINT_URL", "http://127.0.0.1:29424")?
+  env.set("AWS_REGION", "ca-central-1")?
+  env.set("AWS_ACCESS_KEY_ID", "test")?
+  env.set("AWS_SECRET_ACCESS_KEY", "test")?
+  let s = queue_sqs.on_sqs()?
+  let _ = queue.push(s, queue.job("k", "montreal").on_queue("env-test"))?
+  let claim = s.claim
+  let finish = s.finish
+  let got = claim("env-test", 1)?
+  assert_eq(got[0].payload, "montreal")
+  finish(got[0], queue.Finish("done", "", 0, true, 0, ""))?
+  closed(s)
+}
+
+// ================================================================ workers
+
+// Two stores (as two programs would have), three workers each: every job
+// runs once.
+fn test_two_workers_never_run_the_same_job() -> ! {
+  let s1 = queue_sqs.store_with(local(), "two-")
+  let s2 = queue_sqs.store_with(local(), "two-")
+  let ran: Channel[String] = channel()
+  let record = fn(j: queue.Job) -> ! {
+    ran.send(j.payload)
+  }
+  for i in 0..30 {
+    let _ = queue.push(s1, queue.job("once", "job {i}").tries(1))?
+  }
+  let a = queue.worker(s1).handle("once", record).serve("default", 3).poll_every(50).start()?
+  let b = queue.worker(s2).handle("once", record).serve("default", 3).poll_every(50).start()?
+
+  var seen: Map[String, Int] = {}
+  var twice = 0
+  for _ in 0..30 {
+    let p = ran.receive_within(30_000) ?? panic("a job never ran")
+    if (seen[p] ?? 0) > 0 {
+      twice += 1
+    }
+    seen[p] = 1
+  }
+  a.stop()
+  b.stop()
+  assert_eq(seen.len(), 30)
+  assert_eq(twice, 0)
+  assert_eq(ran.receive_within(500) ?? "nothing more", "nothing more")
+  closed(s1)
+  closed(s2)
+}
+
+// A worker hears of a job pushed through its store at once: with a poll
+// every 60 seconds, it still runs within moments.
+fn test_a_worker_is_woken_when_a_job_is_pushed() -> ! {
+  let s = queue_sqs.store_with(local(), "woken-")
+  let ran: Channel[String] = channel()
+  let r = queue.worker(s).handle("ok", fn(j: queue.Job) -> ! { ran.send(j.payload) }).serve("woken", 1).poll_every(60_000).start()?
+  time.sleep(300)
+  let _ = queue.push(s, queue.job("ok", "now").on_queue("woken"))?
+  assert_eq(ran.receive_within(10_000) ?? "nothing", "now")
+  r.stop()
+  closed(s)
+}
+
+// Asking to wake on queues, then not any more; closing the store tells the
+// workers still waiting.
+fn test_wake_stop_and_close() -> ! {
+  let s = queue_sqs.store_with(local(), "wake-")
+  let wake = s.wake
+  let first = wake(["a"])? ?? panic("no wake")
+  let second = wake(["b"])? ?? panic("no wake")
+  let stop = first.stop
+  stop()
+  let _ = queue.push(s, queue.job("k", "").on_queue("b"))?
+  assert_eq(second.ch.receive_within(5_000) ?? "nothing", "b")
+  assert_eq(first.ch.receive_within(1_000) ?? "closed", "closed")
+  closed(s)
+  assert_eq(second.ch.receive_within(1_000) ?? "closed", "closed")
+}
+
+// ================================================================ what SQS keeps
+
+// Counts come from the queues' own attributes; clear purges a queue, its
+// dead queue, or both.
+fn test_counts_and_clear() -> ! {
+  let s = queue_sqs.store_with(local(), "counts-")
+  let _ = queue.push(s, queue.job("k", "1").on_queue("emails"))?
+  let _ = queue.push(s, queue.job("k", "2").on_queue("emails").delay(60_000))?
+  let _ = queue.push(s, queue.job("k", "3").on_queue("emails"))?
+  let claim = s.claim
+  let finish = s.finish
+  let taken = claim("emails", 1)?
+  finish(taken[0], queue.Finish("dead", "gone", 0, true, 1, ""))?
+  let _running = claim("emails", 1)?
+
+  let c = queue.counts(s)?
+  assert_eq(c["emails/ready"] ?? 0, 1)
+  assert_eq(c["emails/running"] ?? 0, 1)
+  assert_eq(c["emails/dead"] ?? 0, 1)
+
+  assert_eq(queue.clear(s, "emails", "dead")?, 1)
+  assert_eq(queue.clear(s, "", "ready")?, 2)
+  assert_eq(queue.clear(s, "", "")?, 0)
+  assert_eq(queue.clear(s, "emails", "done")?, 0)
+  let after = queue.counts(s)?
+  assert_eq(after["emails/ready"] ?? 0, 0)
+  assert_eq(after["emails/dead"] ?? 0, 0)
+  closed(s)
+}
+
+// Looking up, listing and changing jobs by id: SQS can't, and says so.
+fn test_what_sqs_cant_do() -> ! {
+  let s = queue_sqs.store_with(local(), "cant-")
+  let found = match queue.find(s, 1) {
+    ok(_) -> "found"
+    err(e) -> kind(e)
+  }
+  assert_eq(found, "Unavailable")
+  let listed = match queue.list(s, "ready", "", 10) {
+    ok(_) -> "listed"
+    err(e) -> kind(e)
+  }
+  assert_eq(listed, "Unavailable")
+  let change = s.change
+  let changed = match change(1, "retry") {
+    ok(_) -> "changed"
+    err(e) -> kind(e)
+  }
+  assert_eq(changed, "Unavailable")
+  let rescue = s.rescue
+  let prune = s.prune
+  assert_eq(rescue(0)?, 0)
+  assert_eq(prune(0)?, 0)
+  closed(s)
+}
+
+// Touching a job hides it for its time limit again: held past its first
+// limit, it isn't given to another. An id not held is left alone.
+fn test_touch_keeps_a_job() -> ! {
+  let s = queue_sqs.store_with(local(), "touch-")
+  let _ = queue.push(s, queue.job("k", "long").with_timeout(1_000))?
+  let claim = s.claim
+  let touch = s.touch
+  let finish = s.finish
+  let j = claim("default", 1)? [0]
+  for _ in 0..4 {
+    time.sleep(800)
+    touch(j.id, "still at it")?
+  }
+  assert_eq(claim("default", 1)?.len(), 0)
+  touch(123, "not held")?
+  finish(j, queue.Finish("done", "", 0, true, 0, ""))?
+  closed(s)
+}
+
+// A job shown again past its tries (its workers kept stopping) goes to the
+// dead queue instead.
+fn test_a_job_shown_again_past_its_tries() -> ! {
+  let s = queue_sqs.store_with(local(), "tries-")
+  let _ = queue.push(s, queue.job("k", "crashy").tries(1).with_timeout(500))?
+  let claim = s.claim
+  assert_eq(claim("default", 1)?.len(), 1)
+  time.sleep(3_000)
+  assert_eq(claim("default", 1)?.len(), 0)
+  assert_eq((queue.counts(s)?)["default/dead"] ?? 0, 1)
+  closed(s)
+}
+
+// A job waiting longer than SQS's 15 minutes carries the time in its body,
+// and is sent again until then.
+fn test_a_wait_longer_than_sqs_takes() -> ! {
+  let c = local()
+  let s = queue_sqs.store_with(c, "long-")
+  let _ = queue.push(s, queue.job("k", "later").delay(20 * 60_000))?
+  assert_eq((queue.counts(s)?)["default/ready"] ?? 0, 1)
+
+  // The same, due in two seconds: the first look sends it on.
+  let url = c.queue_url("long-default")?
+  let body = queue_sqs.Body(42, "k", "soon", "default", 0, 0, 3, 60_000, none, "", "", "", time.now().unix_ms() + 2_000)
+  let _ = c.send(url, json.encode(body))?
+  let claim = s.claim
+  let finish = s.finish
+  assert_eq(claim("default", 1)?.len(), 0)
+  time.sleep(4_000)
+  let got = claim("default", 1)?
+  assert_eq(got.len(), 1)
+  assert_eq(got[0].payload, "soon")
+  assert_eq(got[0].attempt, 1)
+  finish(got[0], queue.Finish("done", "", 0, true, 0, ""))?
+  closed(s)
+}
+
+// A message that isn't a job (sent by another program) goes to the dead
+// queue as it is.
+fn test_a_body_that_isnt_a_job() -> ! {
+  let c = local()
+  let s = queue_sqs.store_with(c, "odd-")
+  let url = c.create_queue("odd-default", sqs.queue())?
+  let _ = c.send(url, "not json")?
+  let claim = s.claim
+  assert_eq(claim("default", 5)?.len(), 0)
+  let dead = c.receive(c.queue_url("odd-default-dead")?, sqs.receiving().wait(0))?
+  assert_eq(dead[0].body, "not json")
+  closed(s)
+}
+
+// A queue name SQS can't take.
+fn test_a_queue_name_sqs_refuses() -> ! {
+  let s = queue_sqs.store(local())
+  let got = match queue.push(s, queue.job("k", "").on_queue("émails")) {
+    ok(_) -> "pushed"
+    err(e) -> kind(e)
+  }
+  assert_eq(got, "Invalid")
+  closed(s)
+}
+
+// A queue deleted while a worker holds one of its jobs: taking and
+// finishing say so.
+fn test_a_queue_that_goes_away() -> ! {
+  let c = local()
+  let s = queue_sqs.store_with(c, "gone-")
+  let _ = queue.push(s, queue.job("k", "x"))?
+  let claim = s.claim
+  let finish = s.finish
+  let j = claim("default", 1)? [0]
+  c.delete_queue(c.queue_url("gone-default")?)?
+  let finished = match finish(j, queue.Finish("done", "", 0, true, 0, "")) {
+    ok -> "finished"
+    err(e) -> kind(e)
+  }
+  assert(finished != "finished", "the delete fails: {finished}")
+  let claimed = match claim("default", 1) {
+    ok(_) -> "claimed"
+    err(e) -> kind(e)
+  }
+  assert(claimed != "claimed", "the receive fails: {claimed}")
+  closed(s)
+}
+
+// A server that's down: pushing says so. (Each test runs as its own
+// program, so this address is only this test's.)
+fn test_a_server_that_is_down() {
+  env.set("AWS_ENDPOINT_URL", "http://127.0.0.1:1") catch e { panic(e.message) }
+  let c = sqs.client(aws.session_with("ca-central-1", aws.credentials("test", "test", ""))).with_attempts(1)
+  let s = queue_sqs.store(c)
+  let got = match queue.push(s, queue.job("k", "")) {
+    ok(_) -> "pushed"
+    err(e) -> kind(e)
+  }
+  assert_eq(got, "Unavailable")
+  closed(s)
+}
+
+// A store that's closed answers its workers with Unavailable.
+fn test_a_closed_store() -> ! {
+  let s = queue_sqs.store_with(local(), "closed-")
+  let _ = queue.push(s, queue.job("k", ""))?
+  closed(s)
+  time.sleep(100)
+  let claim = s.claim
+  let got = match claim("default", 1) {
+    ok(_) -> "claimed"
+    err(e) -> kind(e)
+  }
+  assert_eq(got, "Unavailable")
+  let pushed = match queue.push(s, queue.job("k", "")) {
+    ok(_) -> "pushed"
+    err(e) -> kind(e)
+  }
+  assert_eq(pushed, "Unavailable")
+}

@@ -1,0 +1,61 @@
+name: 🐞 Bug report
+description: "Something the queue_sqs package does wrong"
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting a problem with queue_sqs (the queue's SQS store). If it looks like a problem in the queue itself (with any store), report it in binx-packages/queue; in BinX itself, in binx-lang/compiler.
+
+  - type: textarea
+    id: happened
+    attributes:
+      label: What happened?
+      description: What you did, what you expected, and what happened instead.
+    validations:
+      required: true
+
+  - type: textarea
+    id: report
+    attributes:
+      label: Your setup
+      description: Paste the output of `binx report --info` (your system, binx and project), or say where it happens, like "the playground in Firefox".
+      render: markdown
+    validations:
+      required: true
+
+  - type: input
+    id: version
+    attributes:
+      label: binx version
+      description: The output of `binx --version`.
+      placeholder: "binx 0.1.0 (editions 2026, 2027)"
+    validations:
+      required: true
+
+  - type: input
+    id: package
+    attributes:
+      label: queue_sqs package version
+      description: The version in your binx.lock.
+    validations:
+      required: true
+
+  - type: input
+    id: server
+    attributes:
+      label: Server
+      description: Amazon SQS or the emulator you use (ElasticMQ, LocalStack), and the queue type.
+      placeholder: Amazon SQS, standard queues, ca-central-1
+    validations:
+      required: true
+
+  - type: textarea
+    id: program
+    attributes:
+      label: The smallest program that shows it
+      description: A short program, and a small input file if it needs one (or how to make it).
+      render: binx
+    validations:
+      required: true
