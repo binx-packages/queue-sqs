@@ -59,7 +59,7 @@ SQS keeps messages, not a table of jobs: it can't look one up by the queue's id,
 
 **Not kept:** priorities (SQS has none: jobs come roughly in the order they were sent) and progress messages.
 
-**Needs a coordinator** (`queue.with_coord`, for example on Redis or PostgreSQL): unique jobs, rate limits, batches and running on one server only, which need a shared place for locks and counters that SQS doesn't have.
+**Needs a coordinator** (`store.with_coord(...)`, borrowing a Redis or PostgreSQL store's `coord`): unique jobs, rate limits, batches and running on one server only, which need a shared place for locks and counters that SQS doesn't have.
 
 **Answers Unavailable:** `queue.find`, `queue.list`, and retrying, cancelling or deleting one job by id (`queue.retry`, `queue.cancel`, `queue.delete`). Dead jobs wait in the queue `<queue>-dead`, where `queue.counts` counts them, `queue.clear(s, name, "dead")` empties it, and the AWS console or SQS's "start DLQ redrive" (`sqs.move_messages` in the sqs package) can send them back.
 
@@ -96,7 +96,7 @@ The IAM actions the store uses, on `arn:aws:sqs:<region>:<account>:<prefix>*`: `
 | Failed jobs | The `failed_jobs` table in your database | The queue `<queue>-dead`, with the last error |
 | A worker that crashes | The message comes back after the visibility timeout | The same, after the job's own time limit, and counted as a try |
 | Queues | Must exist | Made on first use, or looked up |
-| Unique jobs, rate limits, batches | Need the cache and the database | Need a coordinator (`queue.with_coord`) |
+| Unique jobs, rate limits, batches | Need the cache and the database | Need a coordinator (`store.with_coord(...)`) |
 | `queue:clear` | `PurgeQueue` | `PurgeQueue` |
 | Workers woken on a push | No: they poll | Yes in the same program; others poll |
 
