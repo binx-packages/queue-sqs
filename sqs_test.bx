@@ -206,9 +206,19 @@ fn test_a_job_shown_again_past_its_tries() -> ! {
   let _ = queue.push(s, queue.job("k", "crashy").tries(1).with_timeout(500))?
   let claim = s.claim
   assert_eq(claim("default", 1)?.len(), 1)
-  time.sleep(3_000)
-  assert_eq(claim("default", 1)?.len(), 0)
-  assert_eq((queue.counts(s)?)["default/dead"] ?? 0, 1)
+
+  // SQS shows it again once it's been hidden its time (2 s): the next
+  // claim moves it to the dead queue, and takes nothing.
+  var dead = 0
+  for _ in 0..150 {
+    assert_eq(claim("default", 1)?.len(), 0)
+    dead = (queue.counts(s)?)["default/dead"] ?? 0
+    if dead > 0 {
+      break
+    }
+    time.sleep(100)
+  }
+  assert_eq(dead, 1)
   closed(s)
 }
 
