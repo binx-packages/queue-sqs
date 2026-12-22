@@ -188,7 +188,7 @@ fn test_touch_keeps_a_job() -> ! {
   let claim = s.claim
   let touch = s.touch
   let finish = s.finish
-  let j = claim("default", 1)? [0]
+  let j = claim("default", 1)?[0]
   for _ in 0..4 {
     time.sleep(800)
     touch(j.id, "still at it")?
@@ -279,7 +279,7 @@ fn test_a_queue_that_goes_away() -> ! {
   let _ = queue.push(s, queue.job("k", "x"))?
   let claim = s.claim
   let finish = s.finish
-  let j = claim("default", 1)? [0]
+  let j = claim("default", 1)?[0]
   c.delete_queue(c.queue_url("gone-default")?)?
   let finished = match finish(j, queue.Finish("done", "", 0, true, 0, "")) {
     ok -> "finished"
