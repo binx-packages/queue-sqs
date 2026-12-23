@@ -5,5 +5,19 @@
     "aws": "github.com/binx-packages/aws@main",
     "queue": "github.com/binx-packages/queue@main",
     "sqs": "github.com/binx-packages/sqs@main"
+  },
+  "permissions": {
+    "aws": [
+      "network",
+      "files",
+      "environment"
+    ],
+    "postgres": [
+      "network"
+    ],
+    "queue": [
+      "network",
+      "files"
+    ]
   }
 }

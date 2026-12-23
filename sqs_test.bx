@@ -80,7 +80,7 @@ fn test_two_workers_never_run_the_same_job() -> ! {
   var seen: Map[String, Int] = {}
   var twice = 0
   for _ in 0..30 {
-    let p = ran.receive_within(30_000) ?? panic("a job never ran")
+    let p = ran.receive_within(30_000).value() ?? panic("a job never ran")
     if (seen[p] ?? 0) > 0 {
       twice += 1
     }
@@ -90,7 +90,7 @@ fn test_two_workers_never_run_the_same_job() -> ! {
   b.stop()
   assert_eq(seen.len(), 30)
   assert_eq(twice, 0)
-  assert_eq(ran.receive_within(500) ?? "nothing more", "nothing more")
+  assert_eq(ran.receive_within(500).value() ?? "nothing more", "nothing more")
   closed(s1)
   closed(s2)
 }
@@ -103,7 +103,7 @@ fn test_a_worker_is_woken_when_a_job_is_pushed() -> ! {
   let r = queue.worker(s).handle("ok", fn(j: queue.Job) -> ! { ran.send(j.payload) }).serve("woken", 1).poll_every(60_000).start()?
   time.sleep(300)
   let _ = queue.push(s, queue.job("ok", "now").on_queue("woken"))?
-  assert_eq(ran.receive_within(10_000) ?? "nothing", "now")
+  assert_eq(ran.receive_within(10_000).value() ?? "nothing", "now")
   r.stop()
   closed(s)
 }
@@ -118,10 +118,10 @@ fn test_wake_stop_and_close() -> ! {
   let stop = first.stop
   stop()
   let _ = queue.push(s, queue.job("k", "").on_queue("b"))?
-  assert_eq(second.ch.receive_within(5_000) ?? "nothing", "b")
-  assert_eq(first.ch.receive_within(1_000) ?? "closed", "closed")
+  assert_eq(second.ch.receive_within(5_000).value() ?? "nothing", "b")
+  assert_eq(first.ch.receive_within(1_000).value() ?? "closed", "closed")
   closed(s)
-  assert_eq(second.ch.receive_within(1_000) ?? "closed", "closed")
+  assert_eq(second.ch.receive_within(1_000).value() ?? "closed", "closed")
 }
 
 // ================================================================ what SQS keeps
