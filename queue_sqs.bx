@@ -118,64 +118,64 @@ private fn sqs_store(c: sqs.Client, urls: Channel[Find], holder: Channel[Ask], h
 
   queue.Store(
     "sqs",
-  // push
+    // push
     fn(jobs: List[queue.Job]) -> List[Int]! {
-    var ids: List[Int] = []
-    for j in jobs {
-      var out = j
-      out.id = new_id()
-      let wait = if j.at_ms > 0 { j.at_ms - time.now().unix_ms() } else { j.delay_ms }
-      let url = url_of("{prefix}{j.queue}")?
-      send(c, url, body_of(out, 0, ""), wait)?
-      hub.send(Pushed(j.queue))
-      ids.push(out.id)
-    }
-    ids
-  },
-  // claim
+      var ids: List[Int] = []
+      for j in jobs {
+        var out = j
+        out.id = new_id()
+        let wait = if j.at_ms > 0 { j.at_ms - time.now().unix_ms() } else { j.delay_ms }
+        let url = url_of("{prefix}{j.queue}")?
+        send(c, url, body_of(out, 0, ""), wait)?
+        hub.send(Pushed(j.queue))
+        ids.push(out.id)
+      }
+      ids
+    },
+    // claim
     fn(name: String, n: Int) -> List[queue.Job]! {
-    let reply: Channel[List[queue.Job]!] = channel()
-    holder.send(Claim("{prefix}{name}", n, reply))
-    reply.receive() ?? []
-  },
-  // finish
+      let reply: Channel[List[queue.Job]!] = channel()
+      holder.send(Claim("{prefix}{name}", n, reply))
+      reply.receive() ?? []
+    },
+    // finish
     fn(j: queue.Job, f: queue.Finish) -> ! {
-    if f.state == "ready" {
-      // Its errors and meta changed: sent again, as a new message
-      // carrying the attempts so far, then the old one goes.
-      var again = j
-      again.exceptions = f.errors
-      let base = if f.counted { j.attempt } else { j.attempt - 1 }
-      send(c, url_of("{prefix}{j.queue}")?, body_of(again, base, f.error), f.retry_in_ms)?
-    } else if f.state == "dead" {
-      var dead = j
-      dead.exceptions = f.errors
-      let _ = c.send(url_of("{prefix}{j.queue}-dead")?, json.encode(body_of(dead, j.attempt, f.error)))?
-    }
-    let reply: Channel[Int!] = channel()
-    holder.send(Delete(j.id, reply))
-    let _ = reply.receive() ?? 0
-  },
-  // touch: SQS keeps no progress, but the job stays hidden for its time
-  // limit again, as a worker still at it.
+      if f.state == "ready" {
+        // Its errors and meta changed: sent again, as a new message
+        // carrying the attempts so far, then the old one goes.
+        var again = j
+        again.exceptions = f.errors
+        let base = if f.counted { j.attempt } else { j.attempt - 1 }
+        send(c, url_of("{prefix}{j.queue}")?, body_of(again, base, f.error), f.retry_in_ms)?
+      } else if f.state == "dead" {
+        var dead = j
+        dead.exceptions = f.errors
+        let _ = c.send(url_of("{prefix}{j.queue}-dead")?, json.encode(body_of(dead, j.attempt, f.error)))?
+      }
+      let reply: Channel[Int!] = channel()
+      holder.send(Delete(j.id, reply))
+      let _ = reply.receive() ?? 0
+    },
+    // touch: SQS keeps no progress, but the job stays hidden for its time
+    // limit again, as a worker still at it.
     fn(id: Int, _progress: String) -> ! {
-    let reply: Channel[Int!] = channel()
-    holder.send(Touch(id, reply))
-    let _ = reply.receive() ?? 0
-  },
-  // find
+      let reply: Channel[Int!] = channel()
+      holder.send(Touch(id, reply))
+      let _ = reply.receive() ?? 0
+    },
+    // find
     fn(_id: Int) -> queue.Stored?! {
-    Unavailable("queue_sqs: SQS can't look a job up by the queue's id; queue.counts gives how many wait")
-  },
-  // list
+      Unavailable("queue_sqs: SQS can't look a job up by the queue's id; queue.counts gives how many wait")
+    },
+    // list
     fn(_state: String, _name: String, _n: Int) -> List[queue.Stored]! {
-    Unavailable("queue_sqs: SQS can't list jobs; queue.counts gives how many wait")
-  },
-  // change
+      Unavailable("queue_sqs: SQS can't list jobs; queue.counts gives how many wait")
+    },
+    // change
     fn(_id: Int, _what: String) -> Bool! {
-    Unavailable("queue_sqs: SQS can't find a job by the queue's id to retry, cancel or delete it; dead jobs wait in the queue <queue>-dead")
-  },
-  /*
+      Unavailable("queue_sqs: SQS can't find a job by the queue's id to retry, cancel or delete it; dead jobs wait in the queue <queue>-dead")
+    },
+    /*
       clear: empties a queue's waiting jobs (state "ready"), its dead ones
       ("dead"), or both (""), with SQS's PurgeQueue, as Laravel does. It
       gives how many SQS counted, and takes jobs workers hold too. SQS
@@ -183,50 +183,50 @@ private fn sqs_store(c: sqs.Client, urls: Channel[Find], holder: Channel[Ask], h
       with Conflict.
     */
     fn(name: String, state: String) -> Int! {
-    var n = 0
-    for q in queues(c, prefix, name)? {
-      if state == "" or state == "ready" {
-        n += purge(c, url_of("{prefix}{q}")?)?
+      var n = 0
+      for q in queues(c, prefix, name)? {
+        if state == "" or state == "ready" {
+          n += purge(c, url_of("{prefix}{q}")?)?
+        }
+        if state == "" or state == "dead" {
+          n += purge(c, url_of("{prefix}{q}-dead")?)?
+        }
       }
-      if state == "" or state == "dead" {
-        n += purge(c, url_of("{prefix}{q}-dead")?)?
-      }
-    }
-    n
-  },
-  // counts: from each queue's attributes
+      n
+    },
+    // counts: from each queue's attributes
     fn() -> Map[String, Int]! {
-    var out: Map[String, Int] = {}
-    for url in c.queues(prefix)? {
-      let name = name_in(url).slice(prefix.len(), name_in(url).len())
-      let k = c.counts(url)?
-      if name.ends_with("-dead") {
-        out = add_count(out, "{name.slice(0, name.len() - 5)}/dead", k.waiting + k.delayed + k.in_flight)
-      } else {
-        out = add_count(out, "{name}/ready", k.waiting + k.delayed)
-        out = add_count(out, "{name}/running", k.in_flight)
+      var out: Map[String, Int] = {}
+      for url in c.queues(prefix)? {
+        let name = name_in(url).slice(prefix.len(), name_in(url).len())
+        let k = c.counts(url)?
+        if name.ends_with("-dead") {
+          out = add_count(out, "{name.slice(0, name.len() - 5)}/dead", k.waiting + k.delayed + k.in_flight)
+        } else {
+          out = add_count(out, "{name}/ready", k.waiting + k.delayed)
+          out = add_count(out, "{name}/running", k.in_flight)
+        }
       }
-    }
-    out
-  },
-  // rescue: SQS shows a job again itself when it's been hidden too long
+      out
+    },
+    // rescue: SQS shows a job again itself when it's been hidden too long
     fn(_grace: Int) -> Int! { 0 },
-  // prune: finished jobs aren't kept
+    // prune: finished jobs aren't kept
     fn(_ms: Int) -> Int! { 0 },
-  // wake: this program's workers, told by its pushes; workers in other
-  // programs look on their timer
+    // wake: this program's workers, told by its pushes; workers in other
+    // programs look on their timer
     fn(names: List[String]) -> queue.Wake?! {
-    let ch: Channel[String] = channel()
-    let id = crypto.random_bytes(6).hex()
-    hub.send(Watch(id, names, ch))
-    queue.Wake(ch, fn() { hub.send(Unwatch(id)) })
-  },
+      let ch: Channel[String] = channel()
+      let id = crypto.random_bytes(6).hex()
+      hub.send(Watch(id, names, ch))
+      queue.Wake(ch, fn() { hub.send(Unwatch(id)) })
+    },
     none,
     fn() {
-    holder.send(Stop)
-    urls.send(Find("", channel()))
-    hub.send(Quit)
-  },
+      holder.send(Stop)
+      urls.send(Find("", channel()))
+      hub.send(Quit)
+    },
   )
 }
 
