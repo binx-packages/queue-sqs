@@ -3,8 +3,8 @@
   "packages": {
     "github.com/binx-packages/aws": {
       "version": "main",
-      "commit": "fec2cf28710edcb372d666d6611a6a44e0ea28cd",
-      "sha256": "97591b17378ee233196a9e1a131ec18793ee2d1d6cb6df6f7dc444e6eb3fa160"
+      "commit": "7edb7b5fffce396c78ff71a1614fe24cc3c9dd09",
+      "sha256": "7a8d2eec62cbe5762b457883c6f1201d4e8b34706ec0c4b6a63eb18bea493a45"
     },
     "github.com/binx-packages/postgres": {
       "version": "main",
@@ -13,12 +13,12 @@
     },
     "github.com/binx-packages/queue": {
       "version": "main",
-      "commit": "33acfb76d2c423cfb805b102824acd59ee5708a9",
-      "sha256": "d5ac7d48080a722b02e8ad606964eaf426bccf41e954197115d716f425a4acfd"
+      "commit": "6f893a5dc3ee92db94c0c5c69490c8d2cc4a55a0",
+      "sha256": "65c706aa2fa1e13ec89d548845cee7e86bdb513fdd3d13dff2c9095e1826f547"
     },
     "github.com/binx-packages/sqs": {
       "version": "main",
-      "commit": "57043afe3e4b35f0df1a50c8b94942503b21f76b",
+      "commit": "f4351dba182f3913eaa75b258e86ade2aee2ab8a",
       "sha256": "512e5c5ca7be0c6d823160100046fadc4384d665740d3c40a413bfe1c290a20e"
     }
   }
